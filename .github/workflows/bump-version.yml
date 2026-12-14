@@ -1,15 +1,54 @@
 name: Bump version tag on merge
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [main]
 
 permissions:
   contents: write
-  pull-requests: write
+  pull-requests: read
+
+concurrency:
+  group: tag-main
+  cancel-in-progress: false
 
 jobs:
   tag:
-    uses: git-mastery/actions/.github/workflows/bump-version.yml@main
-    secrets: inherit
+    if: github.repository == 'git-mastery/app'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const { data: pulls } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+              ...context.repo,
+              commit_sha: context.sha,
+            })
+            const merged = pulls.find(pr =>
+              pr.merged_at && pr.base.ref === 'main' && pr.merge_commit_sha === context.sha
+            )
+            if (!merged) return
+
+            const bumps = ['major', 'minor', 'patch']
+            const index = bumps.findIndex(bump =>
+              merged.labels.some(label => label.name === `bump:${bump}`)
+            )
+            if (index === -1) return
+
+            const tags = await github.paginate(github.rest.repos.listTags, {
+              ...context.repo,
+              per_page: 100,
+            })
+            const stable = tags.filter(tag => /^v\d+\.\d+\.\d+$/.test(tag.name))
+            if (stable.some(tag => tag.commit.sha === context.sha)) return
+
+            const versions = stable.map(tag => tag.name.slice(1).split('.').map(Number))
+            versions.sort((a, b) => b[0] - a[0] || b[1] - a[1] || b[2] - a[2])
+            const next = versions[0] ?? [0, 0, 0]
+            next[index]++
+            next.fill(0, index + 1)
+            await github.rest.git.createRef({
+              ...context.repo,
+              ref: `refs/tags/v${next.join('.')}`,
+              sha: context.sha,
+            })
