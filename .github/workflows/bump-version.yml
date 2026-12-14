@@ -5,7 +5,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: read
   pull-requests: read
 
 concurrency:
@@ -17,7 +17,9 @@ jobs:
     if: github.repository == 'git-mastery/app'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+      - name: Determine the stable tag for the merged PR
+        id: version
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
             const { data: pulls } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
@@ -47,8 +49,13 @@ jobs:
             const next = versions[0] ?? [0, 0, 0]
             next[index]++
             next.fill(0, index + 1)
-            await github.rest.git.createRef({
-              ...context.repo,
-              ref: `refs/tags/v${next.join('.')}`,
-              sha: context.sha,
-            })
+            core.setOutput('tag', `v${next.join('.')}`)
+
+      - name: Create the tag that triggers publishing
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.ORG_PAT }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
