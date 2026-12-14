@@ -1,84 +1,31 @@
 name: Run tests on Git-Mastery (PR)
 
 on:
-  pull_request_target:
+  pull_request:
 
 permissions:
   contents: read
-  pull-requests: read
+
+concurrency:
+  group: test-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   test-e2e-pr:
     name: E2E Tests (${{ matrix.os }})
     if: github.repository == 'git-mastery/app'
-    # Require manual approval before secrets are exposed to untrusted PR code
-    environment: e2e-test
     runs-on: ${{ matrix.os }}
-
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.13"]
 
     steps:
-      # Ubuntu uses a separate PAT to avoid race conditions when multiple runners hit GitHub simultaneously
-      - name: Set GH_TOKEN (Ubuntu)
-        if: matrix.os == 'ubuntu-latest'
-        shell: bash
-        env:
-          GH_PAT: ${{ secrets.GH_PAT_UBUNTU }}
-        run: echo "GH_TOKEN=$GH_PAT" >> $GITHUB_ENV
-
-      - name: Set GH_TOKEN (non-Ubuntu)
-        if: matrix.os != 'ubuntu-latest'
-        shell: bash
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-        run: echo "GH_TOKEN=$GH_PAT" >> $GITHUB_ENV
-
-      - name: Validate GH_TOKEN
-        shell: bash
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "Required PAT secret is missing for ${{ matrix.os }}."
-            exit 1
-          fi
-
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # Explicitly check out the PR branch so we build and test the submitted code
-          # pull_request_target checks out the base branch by default
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
-          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-          python-version: ${{ matrix.python-version }}
+      - uses: ./.github/actions/build-cli
 
-      - name: Install dependencies
-        run: uv sync
-
-      - name: Build binary
-        run: |
-          uv run pyinstaller --onefile main.py --name gitmastery
-
-      - name: Set binary path (Unix)
-        if: runner.os != 'Windows'
-        run: echo "GITMASTERY_BINARY=${{ github.workspace }}/dist/gitmastery" >> $GITHUB_ENV
-
-      - name: Set binary path (Windows)
-        if: runner.os == 'Windows'
-        run: echo "GITMASTERY_BINARY=${{ github.workspace }}/dist/gitmastery.exe" >> $env:GITHUB_ENV
-
-      - name: Configure Git
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-
-      - name: Run E2E tests
-        run: |
-          uv run pytest tests/e2e/ -v
+      - name: Run E2E tests without GitHub authentication
+        run: uv run --locked pytest tests/e2e/ -v -m "not github_auth"
