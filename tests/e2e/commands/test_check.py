@@ -1,3 +1,5 @@
+import pytest
+
 from ..runner import BinaryRunner
 
 
@@ -8,6 +10,7 @@ def test_check_git(runner: BinaryRunner) -> None:
     res.assert_stdout_contains("Git is installed and configured")
 
 
+@pytest.mark.github_auth
 def test_check_github(runner: BinaryRunner) -> None:
     """check github command output indicates Github CLI is installed and configured."""
     res = runner.run(["check", "github"])
