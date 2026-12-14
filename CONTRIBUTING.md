@@ -81,6 +81,7 @@ CI runs tests on Ubuntu, macOS, and Windows against Python 3.13. Ensure your cha
 
 Merging a PR, adding a bump label or pushing a tag does not publish the CLI.
 Maintainers use **Actions → Release CLI → Run workflow** on `main`.
+To check the version rules locally without GitHub credentials, run `uv run --locked pytest tests/test_release.py`.
 
 1. Choose `beta` or `stable`. Use `patch` for fixes, `minor` for compatible additions and `major` for breaking changes to commands, output or workspace formats.
 2. Leave the promotion field empty to use the commit on `main` when you start the run. To promote a published beta, select `stable`, choose its bump and enter the full beta tag. The workflow rebuilds that commit with the stable version.
