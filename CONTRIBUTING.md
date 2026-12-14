@@ -62,17 +62,15 @@ Pre-commit hooks are managed by [lefthook](https://github.com/evilmartians/lefth
 
 ## Running Tests
 
-Tests are end-to-end and require a valid `GH_TOKEN` environment variable (a GitHub personal access token).
+PRs from forks and branches run the same end-to-end tests on Ubuntu, macOS and Windows with Python 3.13. First-time contributors may need a maintainer to approve the workflow. You can run these checks without a GitHub token.
 
 ```bash
-# Run all E2E tests
-uv run pytest tests/e2e/ -v
-
-# Run a specific test file
-uv run pytest tests/e2e/test_foo.py -v
+uv sync --locked
+uv run --locked pyinstaller --onefile main.py --name gitmastery
+uv run --locked pytest tests/e2e/ -v -m "not github_auth"
 ```
 
-CI runs tests on Ubuntu, macOS, and Windows against Python 3.13. Ensure your changes pass on all platforms if they touch platform-specific behaviour.
+On `main`, CI also runs `check github` and remote progress sync with a test account. Mark any test that needs GitHub authentication with `@pytest.mark.github_auth`. The sync test creates and deletes a fork, so use a dedicated test account if you run it locally.
 
 ---
 

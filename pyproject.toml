@@ -38,5 +38,8 @@ dev = [
 [tool.mypy]
 python_version = "3.13"
 
+[tool.pytest.ini_options]
+markers = ["github_auth: requires an authenticated GitHub CLI with delete_repo scope"]
+
 [tool.uv]
 package = false

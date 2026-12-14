@@ -1,0 +1,16 @@
+name: Build CLI for E2E tests
+description: Install locked dependencies and build the Git-Mastery binary
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      with:
+        enable-cache: true
+        python-version: "3.13"
+
+    - shell: bash
+      run: |
+        uv sync --locked
+        uv run --locked pyinstaller --onefile main.py --name gitmastery
+        git config --global user.name "github-actions[bot]"
+        git config --global user.email "github-actions[bot]@users.noreply.github.com"

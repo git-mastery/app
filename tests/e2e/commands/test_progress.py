@@ -12,6 +12,7 @@ def test_progress_show(runner: BinaryRunner, gitmastery_root: Path) -> None:
     res.assert_stdout_contains("Your Git-Mastery progress:")
 
 
+@pytest.mark.github_auth
 def test_progress_sync_on_then_off(runner: BinaryRunner, gitmastery_root: Path) -> None:
     """progress sync on/off toggles progress_remote in the config."""
     res_on = runner.run(["progress", "sync", "on"], cwd=gitmastery_root)
