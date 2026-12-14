@@ -1,13 +1,51 @@
 name: First-time contributor reminder
 
 on:
-  pull_request_target:
-    types: [opened]
+  workflow_run:
+    workflows: ["Run tests on Git-Mastery (PR)"]
+    types: [requested]
 
 permissions:
   pull-requests: write
 
+concurrency:
+  group: remind-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+
 jobs:
   remind:
-    uses: git-mastery/actions/.github/workflows/first-time-contributor.yml@main
-    secrets: inherit
+    if: github.repository == 'git-mastery/app' && github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const run = context.payload.workflow_run
+            const { data: pulls } = await github.rest.pulls.list({
+              ...context.repo,
+              state: 'open',
+              head: `${run.head_repository.owner.login}:${run.head_branch}`,
+            })
+            for (const pr of pulls) {
+              if (pr.head.repo?.id !== run.head_repository.id || pr.head.sha !== run.head_sha) continue
+              if (!['FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR'].includes(pr.author_association)) continue
+
+              const issue = { ...context.repo, issue_number: pr.number }
+              const marker = '<!-- gitmastery-first-contributor -->'
+              const comments = await github.paginate(github.rest.issues.listComments, issue)
+              if (comments.some(c => c.user.login === 'github-actions[bot]' && c.body.includes(marker))) continue
+
+              const login = pr.user.login
+              await github.rest.issues.createComment({
+                ...issue,
+                body: [
+                  marker,
+                  `Welcome @${login}, thanks for your first contribution!`,
+                  '',
+                  'Admins, after merging this PR, add the contributor by commenting:',
+                  '',
+                  `\`@all-contributors please add @${login} for code\``,
+                  '',
+                  `Or run \`npx all-contributors add ${login} code\` locally.`,
+                ].join('\n'),
+              })
+            }
