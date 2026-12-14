@@ -1,0 +1,437 @@
+name: Release CLI
+run-name: ${{ inputs.dry_run && 'Preview' || 'Release' }} ${{ inputs.channel }} ${{ inputs.bump }} from ${{ inputs.promote || github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel
+        type: choice
+        options: [beta, stable]
+        required: true
+      bump:
+        description: Change since the last stable release
+        type: choice
+        options: [patch, minor, major]
+        required: true
+      promote:
+        description: Optional published beta tag to promote to stable, e.g. v7.9.0-beta.2
+        type: string
+      dry_run:
+        description: Build and verify all assets without tagging or publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cli
+  cancel-in-progress: false
+
+env:
+  PACKAGE: ${{ inputs.channel == 'beta' && 'gitmastery-beta' || 'gitmastery' }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  prepare:
+    if: github.repository == 'git-mastery/app' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      previous: ${{ steps.version.outputs.previous }}
+      sha: ${{ steps.source.outputs.sha }}
+      tags: ${{ steps.source.outputs.tags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Select the next version
+        id: version
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          BUMP: ${{ inputs.bump }}
+          PROMOTE: ${{ inputs.promote }}
+        run: |
+          set -o pipefail
+          git tag --list | python3 scripts/release.py "$CHANNEL" "$BUMP" --promote="$PROMOTE" >> "$GITHUB_OUTPUT"
+
+      - name: Check the source commit and its main branch CI
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PREVIOUS: ${{ steps.version.outputs.previous }}
+          PROMOTE: ${{ inputs.promote }}
+        run: |
+          set -euo pipefail
+          sha=$GITHUB_SHA
+          if [[ -n "$PROMOTE" ]]; then
+            published=$(gh release view "$PROMOTE" --json isDraft,isPrerelease --jq '.isPrerelease and (.isDraft | not)')
+            [[ "$published" == true ]] || { echo "::error::Expected a published beta"; exit 1; }
+            sha=$(git rev-parse "refs/tags/$PROMOTE^{commit}")
+            git merge-base --is-ancestor "$sha" "$GITHUB_SHA"
+          fi
+          previous=$(git rev-parse "refs/tags/$PREVIOUS^{commit}")
+          if [[ "$previous" == "$sha" ]] || ! git merge-base --is-ancestor "$previous" "$sha"; then
+            echo "::error::The source must be newer than $PREVIOUS on main"
+            exit 1
+          fi
+          if [[ "$TAG" == *-beta.* ]] && [[ -n "$(git tag --points-at "$sha" --list "${TAG%-beta.*}-beta.*")" ]]; then
+            echo "::error::This commit already has a beta for this version"
+            exit 1
+          fi
+          for workflow in test.yml codeql.yml; do
+            result=$(gh api "repos/$GH_REPO/actions/workflows/$workflow/runs?event=push&branch=main&head_sha=$sha&per_page=1" \
+              --jq '.workflow_runs[0].conclusion')
+            if [[ "$result" != success ]]; then
+              echo "::error::$workflow must pass on main for $sha before release"
+              exit 1
+            fi
+          done
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          git for-each-ref --format='%(objectname) %(refname)' 'refs/tags/v*' | LC_ALL=C sort | sha256sum | awk '{print "tags=" $1}' >> "$GITHUB_OUTPUT"
+          echo "### $TAG from $sha (previous stable $PREVIOUS)" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, platform: linux, arch: amd64 }
+          - { os: ubuntu-24.04-arm, platform: linux, arch: arm64 }
+          - { os: ubuntu-latest, platform: arch, arch: amd64 }
+          - { os: macos-15-intel, platform: macos, arch: amd64 }
+          - { os: macos-latest, platform: macos, arch: arm64 }
+          - { os: windows-latest, platform: windows, arch: amd64 }
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        if: matrix.platform != 'arch'
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Build and check the embedded version
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '__version__ = "%s"\n' "$TAG" > app/version.py
+          case "$PLATFORM" in
+            windows) name=$PACKAGE ;;
+            macos) name=$PACKAGE-$ARCH ;;
+            *) name=$PACKAGE-$VERSION-$PLATFORM-$ARCH ;;
+          esac
+          if [[ "$PLATFORM" == arch ]]; then
+            docker run --rm -v "$PWD:/pkg" -w /pkg -e TAG -e NAME="$name" archlinux:base-devel \
+              bash -euo pipefail -c '
+                pacman -Syu --noconfirm git uv
+                uv sync --locked --python 3.13
+                uv run --locked pyinstaller --onefile main.py --name "$NAME"
+                "dist/$NAME" version | grep -F "Git-Mastery app is $TAG"
+              '
+          else
+            uv sync --locked
+            uv run --locked pyinstaller --onefile main.py --name "$name"
+            if [[ "$PLATFORM" == windows ]]; then name+=.exe; fi
+            "dist/$name" version | grep -F "Git-Mastery app is $TAG"
+          fi
+
+      - name: Package the Linux binary for Debian
+        if: matrix.platform == 'linux'
+        run: bash scripts/package-debian.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cli-${{ env.TAG }}-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  verify:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    outputs:
+      arm64: ${{ steps.check.outputs.arm64 }}
+      amd64: ${{ steps.check.outputs.amd64 }}
+      arch: ${{ steps.check.outputs.arch }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: cli-${{ needs.prepare.outputs.tag }}-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify the complete release and calculate checksums
+        id: check
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          files=("$PACKAGE.exe" "$PACKAGE-$VERSION-arch-amd64")
+          for arch in amd64 arm64; do
+            files+=("$PACKAGE-$arch" "$PACKAGE-$VERSION-linux-$arch" "${PACKAGE}_${VERSION/-beta./.beta}-1_$arch.deb")
+            echo "$arch=$(sha256sum "$PACKAGE-$arch" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          done
+          echo "arch=$(sha256sum "$PACKAGE-$VERSION-arch-amd64" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          for file in "${files[@]}"; do test -s "$file"; done
+          diff <(printf '%s\n' "${files[@]}" | sort) <(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+          sha256sum "${files[@]}" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: [prepare, verify]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: cli-${{ needs.prepare.outputs.tag }}-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish all assets together
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          TAGS: ${{ needs.prepare.outputs.tags }}
+          PREVIOUS: ${{ needs.prepare.outputs.previous }}
+        run: |
+          set -euo pipefail
+          current=$(git ls-remote --tags --refs "https://github.com/$GH_REPO.git" 'refs/tags/v*' | awk '{print $1, $2}' | LC_ALL=C sort | sha256sum | cut -d' ' -f1)
+          if [[ "$TAGS" != "$current" ]]; then
+            echo "::error::Release tags changed since preparation. Start a fresh run."
+            exit 1
+          fi
+          flags=(--latest)
+          if [[ "$TAG" == *-beta.* ]]; then flags=(--prerelease --latest=false); fi
+          gh release create "$TAG" dist/* --target "$SHA" --generate-notes --notes-start-tag "$PREVIOUS" "${flags[@]}"
+
+  homebrew:
+    needs: [prepare, verify, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - &check-retry
+        name: Reject retries of superseded releases
+        if: github.run_attempt > 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ needs.prepare.outputs.tag }}
+        run: |
+          filter='map(select(.isPrerelease == false)) | .[0].tagName'
+          if [[ "$EXPECTED" == *-beta.* ]]; then filter='map(select(.isPrerelease)) | .[0].tagName'; fi
+          latest=$(gh release list --exclude-drafts --limit 100 --json tagName,isPrerelease --jq "$filter")
+          [[ "$latest" == "$EXPECTED" ]] || { echo "::error::$EXPECTED is no longer current"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: git-mastery/homebrew-gitmastery
+          persist-credentials: false
+
+      - name: Generate formula
+        env:
+          FORMULA: ${{ inputs.channel == 'beta' && 'GitmasteryBeta' || 'Gitmastery' }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          ARM64: ${{ needs.verify.outputs.arm64 }}
+          AMD64: ${{ needs.verify.outputs.amd64 }}
+        run: |
+          url="https://github.com/$GH_REPO/releases/download/$TAG"
+          cat > "$PACKAGE.rb" <<RUBY
+          class $FORMULA < Formula
+            desc "CLI tool for Git-Mastery"
+            homepage "https://github.com/$GH_REPO"
+            version "$VERSION"
+
+            on_arm do
+              url "$url/$PACKAGE-arm64"
+              sha256 "$ARM64"
+            end
+
+            on_intel do
+              url "$url/$PACKAGE-amd64"
+              sha256 "$AMD64"
+            end
+
+            def install
+              binary = Hardware::CPU.arm? ? "$PACKAGE-arm64" : "$PACKAGE-amd64"
+              chmod 0755, binary
+              bin.install binary => "$PACKAGE"
+            end
+
+            test do
+              system "#{bin}/$PACKAGE", "--help"
+            end
+          end
+          RUBY
+          ruby -c "$PACKAGE.rb"
+
+      - name: Update tap
+        env:
+          GH_TOKEN: ${{ secrets.ORG_PAT }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          gh auth setup-git
+          git add "$PACKAGE.rb"
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="github-actions[bot]@users.noreply.github.com" commit -m "Update $PACKAGE to $TAG"
+          git push origin HEAD:main
+
+  test-homebrew:
+    needs: [prepare, homebrew]
+    strategy:
+      matrix:
+        os: [macos-15-intel, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check the installed CLI
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          brew install "git-mastery/gitmastery/$PACKAGE"
+          "$PACKAGE" version | grep -F "Git-Mastery app is $TAG"
+
+  winget:
+    needs: [prepare, publish]
+    if: inputs.channel == 'stable'
+    runs-on: windows-latest
+    steps:
+      - *check-retry
+      - uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
+        with:
+          identifier: GitMastery.GitMastery
+          version: ${{ needs.prepare.outputs.version }}
+          release-tag: ${{ needs.prepare.outputs.tag }}
+          token: ${{ secrets.ORG_PAT }}
+          installers-regex: '\.exe$'
+
+  apt:
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    environment: Main
+    steps:
+      - *check-retry
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: git-mastery/${{ env.PACKAGE }}-apt-repo
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: cli-${{ needs.prepare.outputs.tag }}-linux-*
+          merge-multiple: true
+          path: dist
+
+      - name: Install signing tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y reprepro gnupg debsigs
+
+      - name: Sign both architectures and index the packages
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          KEY_ID: ${{ vars.KEY_ID }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d)
+          echo "$GPG_PRIVATE_KEY" | gpg --batch --import
+          echo "$KEY_ID:6:" | gpg --batch --import-ownertrust
+          mkdir -p repo/conf
+          cp pubkey.gpg index.html repo/
+          cat > repo/conf/distributions <<CONF
+          Origin: GitHub
+          Label: ${{ inputs.channel == 'beta' && 'GitHub Git-Mastery Beta' || 'GitHub Git-Mastery' }}
+          Suite: stable
+          Codename: any
+          Components: main
+          Architectures: arm64 amd64
+          SignWith: $KEY_ID
+          CONF
+          for deb in dist/*.deb; do
+            debsigs --gpgopts="--batch --no-tty --pinentry-mode=loopback" --sign=origin --default-key="$KEY_ID" "$deb"
+            reprepro -b repo includedeb any "$deb"
+          done
+
+      - uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4
+        with:
+          personal_token: ${{ secrets.ORG_PAT }}
+          publish_dir: ./repo
+          external_repository: git-mastery/${{ env.PACKAGE }}-apt-repo
+
+  aur:
+    needs: [prepare, verify, publish]
+    runs-on: ubuntu-latest
+    environment: Main
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - *check-retry
+      - name: Generate the Arch package metadata
+        env:
+          CHECKSUM: ${{ needs.verify.outputs.arch }}
+        run: |
+          asset=$PACKAGE-$VERSION-arch-amd64
+          cat > PKGBUILD <<PKG
+          # Maintainer: Jiahao, Woo <woojiahao1234@gmail.com>
+          pkgname=$PACKAGE-bin
+          pkgver=${TAG//-/_}
+          pkgrel=1
+          pkgdesc="Git-Mastery CLI for practicing Git"
+          arch=('x86_64')
+          url="https://github.com/$GH_REPO"
+          license=('MIT')
+          depends=('python')
+          changelog="$PACKAGE.changelog"
+          source=("$asset::https://github.com/$GH_REPO/releases/download/$TAG/$asset")
+          sha256sums=('$CHECKSUM')
+
+          package() {
+            install -Dm755 "\$srcdir/$asset" "\$pkgdir/usr/bin/$PACKAGE"
+          }
+          PKG
+          touch "$PACKAGE.changelog"
+          docker run --rm -v "$PWD:/pkg:ro" archlinux:base-devel \
+            bash -ec 'useradd -m builder; su - builder -c "cp /pkg/PKGBUILD /pkg/*.changelog . && makepkg --printsrcinfo"' > .SRCINFO
+          test -s .SRCINFO
+
+      - name: Update the AUR package
+        env:
+          AUR_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          ssh-keyscan -t ed25519 aur.archlinux.org > ~/.ssh/known_hosts
+          ssh-keygen -lf ~/.ssh/known_hosts | grep -F 'SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4'
+          umask 077
+          echo "$AUR_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          git clone "ssh://aur@aur.archlinux.org/$PACKAGE-bin.git" aur-pkg
+          cp PKGBUILD .SRCINFO aur-pkg/
+          cd aur-pkg
+          if git diff --quiet -- PKGBUILD .SRCINFO; then exit 0; fi
+          echo "Release $TAG" >> "$PACKAGE.changelog"
+          git add PKGBUILD .SRCINFO "$PACKAGE.changelog"
+          git -c user.name="Jiahao, Woo" -c user.email="woojiahao1234@gmail.com" commit -m "Update $PACKAGE to $TAG"
+          git push
